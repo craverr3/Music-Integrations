@@ -244,18 +244,21 @@ class $modify(LevelEditorLayer) {
 
 class $modify(MIPlayLayer, PlayLayer) {
     struct Fields {
+        // Platformer levels don't have a percentage
+        bool m_hasPercentage = false;
         bool m_pauseAtPercent = false;
-        float m_pausePercent = 100.f;
+        int64_t m_pausePercent = 0;
         // Set once media was paused for this attempt, so it isn't paused again if the player resumes it themselves
         bool m_reachedPercent = false;
-        bool m_newAttempt = true;
+        // Set when media may have to start playing again, so on new attempts and when the percentage changes
+        bool m_recheck = true;
     };
 
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        // Platformer levels don't have a percentage
-        bool pauseAtPercent = Mod::get()->getSettingValue<bool>("pause_at_percent") && !level->isPlatformer();
+        bool hasPercentage = !level->isPlatformer();
+        bool pauseAtPercent = hasPercentage && Mod::get()->getSettingValue<bool>("pause_at_percent");
+        m_fields->m_hasPercentage = hasPercentage;
         m_fields->m_pauseAtPercent = pauseAtPercent;
-        m_fields->m_pausePercent = Mod::get()->getSettingValue<int64_t>("pause_percent");
 
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
 
@@ -274,26 +277,59 @@ class $modify(MIPlayLayer, PlayLayer) {
     }
     void resetLevel() {
         PlayLayer::resetLevel();
+        m_fields->m_recheck = true;
+    }
+    // Whether media should be paused in this attempt at all
+    bool isAttemptEligible() {
+        if (!Mod::get()->getSettingValue<bool>("pause_only_from_start")) return true;
+        return !m_isPracticeMode && !m_startPosObject;
+    }
+    // The overlay can turn this on or off in the middle of a level
+    void updatePauseAtPercent() {
         auto fields = m_fields.self();
-        if (!fields->m_pauseAtPercent) return;
-        fields->m_pausePercent = Mod::get()->getSettingValue<int64_t>("pause_percent");
-        fields->m_newAttempt = true;
+        bool enabled = Mod::get()->getSettingValue<bool>("pause_at_percent");
+        if (enabled == fields->m_pauseAtPercent) return;
+        fields->m_pauseAtPercent = enabled;
+
+        auto& pbm = PlaybackManager::get();
+        if (enabled) {
+            pbm.m_immune = false;
+            s_lastMusicState = false;
+            fields->m_recheck = true;
+            return;
+        }
+        fields->m_reachedPercent = false;
+        if (Mod::get()->getSavedValue<bool>("autoEnabled")) {
+            // Back to auto, which keeps media paused for the whole level
+            pbm.control(false);
+            pbm.m_immune = true;
+        } else {
+            pbm.control(true);
+        }
     }
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
         auto fields = m_fields.self();
+        if (!fields->m_hasPercentage) return;
+        this->updatePauseAtPercent();
         if (!fields->m_pauseAtPercent || !m_player1 || m_player1->m_isDead) return;
 
-        bool pastPercent = this->getCurrentPercent() >= fields->m_pausePercent;
-        if (fields->m_newAttempt) {
-            fields->m_newAttempt = false;
+        auto pausePercent = Mod::get()->getSettingValue<int64_t>("pause_percent");
+        if (pausePercent != fields->m_pausePercent) {
+            fields->m_pausePercent = pausePercent;
+            fields->m_recheck = true;
+        }
+
+        bool shouldPause = this->getCurrentPercent() >= static_cast<float>(pausePercent) && this->isAttemptEligible();
+        if (fields->m_recheck) {
+            fields->m_recheck = false;
             // Respawning past the percentage (practice checkpoints) keeps media paused
-            if (!pastPercent) {
+            if (!shouldPause) {
                 fields->m_reachedPercent = false;
                 PlaybackManager::get().control(true);
             }
         }
-        if (pastPercent && !fields->m_reachedPercent) {
+        if (shouldPause && !fields->m_reachedPercent) {
             fields->m_reachedPercent = true;
             PlaybackManager::get().control(false);
         }
