@@ -7,6 +7,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 #endif
 #include "Geode/loader/Event.hpp"
+#include <chrono>
 
 #define WINRT_CPPWINRT
 
@@ -21,6 +22,13 @@ class PlaybackManager {
 protected:
     PlaybackManager() = default;
     async::TaskHolder<web::WebResponse> m_listener;
+
+    std::chrono::steady_clock::time_point m_lastAutoPause{};
+    std::chrono::steady_clock::time_point m_lastAutoResume{};
+    bool m_pauseWanted = false;
+    void markAutoPaused();
+    void onObservedPlaying(std::chrono::steady_clock::time_point observedAt);
+
     void spotifyControlRequest(std::string token, int retryCount = 0, bool play = true);
     void spotifyisPlaybackActive(std::string token, std::function<void(bool)> callback,int retryCount = 0);
     void spotifySkipRequest(std::string token, int retryCount = 0, bool direction = true);
@@ -41,6 +49,7 @@ public:
     void spotifyGetPlaybackInfo(std::string token, int retryCount = 0);
 
     bool m_immune = false;
+    // Whether media is currently paused because of the mod
     bool m_active = false;
 
     struct SongUpdateEvent : Event<SongUpdateEvent, bool(std::string), std::string> {

@@ -20,6 +20,18 @@ bool PlaybackManager::isWindows() {
 }
 
 #ifdef GEODE_IS_WINDOWS
+static std::optional<GlobalSystemMediaTransportControlsSessionPlaybackStatus> getPlaybackStatus(GlobalSystemMediaTransportControlsSession const& session) {
+    if (!session) return std::nullopt;
+    try {
+        auto info = session.GetPlaybackInfo();
+        if (!info) return std::nullopt;
+        return info.PlaybackStatus();
+    } catch (const winrt::hresult_error& e) {
+        log::debug("Failed to get playback info: {}", winrt::to_string(e.message()));
+    }
+    return std::nullopt;
+}
+
 bool PlaybackManager::getMediaManager() {
     if (!isWindows()) {
         log::debug("Running on non-Windows system, skipping media manager initialization.");
@@ -80,10 +92,14 @@ bool PlaybackManager::getMediaManager() {
             session.PlaybackInfoChanged([this](auto s, auto) {
                 if (!s || s != m_mediaManager.GetCurrentSession()) return;
                 Loader::get()->queueInMainThread([this, s] {
-                    auto status = s.GetPlaybackInfo().PlaybackStatus();
+                    auto playbackStatus = getPlaybackStatus(s);
+                    if (!playbackStatus) return;
+                    auto status = *playbackStatus;
                     if (status == lastStatus) return;
                     lastStatus = status;
-                    PlaybackUpdateEvent("playback-update"_spr).send(status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                    bool playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                    if (playing) onObservedPlaying(std::chrono::steady_clock::now());
+                    PlaybackUpdateEvent("playback-update"_spr).send(playing);
                 });
             });
 
@@ -197,20 +213,59 @@ void PlaybackManager::isPlaybackActive(std::function<void(bool)> callback) {
     }
 }
 
+void PlaybackManager::markAutoPaused() {
+    m_active = true;
+    m_lastAutoPause = std::chrono::steady_clock::now();
+}
+
+void PlaybackManager::onObservedPlaying(std::chrono::steady_clock::time_point observedAt) {
+    if (!m_active) return;
+    if (observedAt < m_lastAutoPause + std::chrono::seconds(2)) return;
+    log::debug("Playback resumed externally, auto mode will not resume it");
+    m_active = false;
+}
+
 bool PlaybackManager::control(bool play) {
     if (!isWindows()) {
         if (!Mod::get()->getSavedValue<bool>("hasAuthorized")) return false;
 
         std::string token = Mod::get()->getSavedValue<std::string>("spotify-token", "");
         if (token.empty()) { return false; }
-        PlaybackManager::get().spotifyControlRequest(token, 0, play);
+        // Also stops a pause that is still waiting on Spotify from going through after this
+        m_pauseWanted = !play;
+        if (play) {
+            if (!m_active) return false;
+            m_active = false;
+            spotifyControlRequest(token, 0, true);
+            return true;
+        }
+        // Only pause (and later resume) if something is actually playing
+        spotifyisPlaybackActive(token, [this](bool isPlaying) {
+            if (!isPlaying || !m_pauseWanted) return;
+            std::string token = Mod::get()->getSavedValue<std::string>("spotify-token", "");
+            if (token.empty()) return;
+            markAutoPaused();
+            spotifyControlRequest(token, 0, false);
+        });
         return true;
     } else {
         #ifdef GEODE_IS_WINDOWS
         if (!m_mediaManager || m_immune) return false;
         auto session = m_mediaManager.GetCurrentSession();
         if (!session) return false;
-        play ? session.TryPlayAsync() : session.TryPauseAsync();
+        if (play) {
+            if (!m_active) return false;
+            m_active = false;
+            m_lastAutoResume = std::chrono::steady_clock::now();
+            session.TryPlayAsync();
+        } else {
+            // The player may not report that it's playing yet if it was only just resumed
+            bool resuming = std::chrono::steady_clock::now() < m_lastAutoResume + std::chrono::seconds(2);
+            if (!resuming && getPlaybackStatus(session) != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) return false;
+            m_lastAutoResume = {};
+            markAutoPaused();
+            session.TryPauseAsync();
+        }
         #endif
         return true;
     }
@@ -236,6 +291,8 @@ bool PlaybackManager::skip(bool direction) {
 }
 
 bool PlaybackManager::toggleControl() {
+    m_active = false;
+    m_lastAutoResume = {};
     if (!isWindows()) {
         if (!Mod::get()->getSavedValue<bool>("hasAuthorized")) return false;
 
