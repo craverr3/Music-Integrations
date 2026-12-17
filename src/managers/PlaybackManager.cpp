@@ -234,10 +234,10 @@ bool PlaybackManager::control(bool play) {
 
         std::string token = Mod::get()->getSavedValue<std::string>("spotify-token", "");
         if (token.empty()) { return false; }
-        if (play) {
-            if (!m_active) return false;
-            m_active = false;
-        }
+        // Also stops a pause that is still waiting on Spotify from going through after this
+        m_pauseWanted = !play;
+        // m_active is cleared once Spotify confirms, so a pause interrupting this still knows to resume later
+        if (play && !m_active) return false;
         PlaybackManager::get().spotifyControlRequest(token, 0, play);
         return true;
     } else {
@@ -248,9 +248,13 @@ bool PlaybackManager::control(bool play) {
         if (play) {
             if (!m_active) return false;
             m_active = false;
+            m_lastAutoResume = std::chrono::steady_clock::now();
             session.TryPlayAsync();
         } else {
-            if (getPlaybackStatus(session) != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) return false;
+            // The player may not report that it's playing yet if it was only just resumed
+            bool resuming = std::chrono::steady_clock::now() < m_lastAutoResume + std::chrono::seconds(2);
+            if (!resuming && getPlaybackStatus(session) != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) return false;
+            m_lastAutoResume = {};
             markAutoPaused();
             session.TryPauseAsync();
         }
@@ -281,6 +285,7 @@ bool PlaybackManager::skip(bool direction) {
 
 bool PlaybackManager::toggleControl() {
     m_active = false;
+    m_lastAutoResume = {};
     if (!isWindows()) {
         if (!Mod::get()->getSavedValue<bool>("hasAuthorized")) return false;
 
@@ -476,7 +481,9 @@ void PlaybackManager::spotifyControlRequest(std::string token, int retryCount, b
 
     if (checkState) {
         spotifyisPlaybackActive(token, [this, play](bool isPlaying) {
+            if (!play && !m_pauseWanted) return;
             if (isPlaying == play) {
+                if (play) m_active = false;
                 log::debug("Playback already {}, skipping request", play ? "playing" : "paused");
                 PlaybackUpdateEvent("playback-update"_spr).send(play);
                 return;
@@ -516,10 +523,15 @@ void PlaybackManager::spotifyControlRequest(std::string token, int retryCount, b
             }
             
             if (code == 500) { Mod::get()->setSavedValue<bool>("hasAuthorized", false); return; }
-            if (code == 404) { log::debug("No active device"); return; }
+            if (code == 404) {
+                log::debug("No active device");
+                if (play) m_active = false;
+                return;
+            }
             
             if (value.ok()) {
                 spotifyOnSuccess();
+                if (play) m_active = false;
                 PlaybackUpdateEvent("playback-update"_spr).send(play);
                 log::debug("Successfully {} playback", play ? "started" : "paused");
                 return;

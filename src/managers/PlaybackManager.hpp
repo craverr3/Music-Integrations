@@ -39,6 +39,8 @@ protected:
     bool spotifyRegisterControl();
 
     std::chrono::steady_clock::time_point m_lastAutoPause{};
+    std::chrono::steady_clock::time_point m_lastAutoResume{};
+    bool m_pauseWanted = false;
     void markAutoPaused();
     void onObservedPlaying(std::chrono::steady_clock::time_point observedAt);
 

@@ -35,6 +35,22 @@
 			"name": "Overlay Keybind",
 			"description": "The keybind to open the overlay.",
 			"default": "`"
+		},
+		"pause_at_percent": {
+			"type": "bool",
+			"name": "Pause at Percentage",
+			"description": "Keeps your media playing in a level and only pauses it once you reach the <cy>Pause Percentage</c>. It starts playing again when you <cr>die</c>, restart or leave the level. Works with or without <cg>Auto</c>; if both are on, this decides when media pauses inside levels. <cr>Does not apply to platformer levels.</c>",
+			"default": false
+		},
+		"pause_percent": {
+			"type": "int",
+			"name": "Pause Percentage",
+			"description": "How far into a level you need to get before your media is paused. Changes apply from your next attempt.",
+			"default": 50,
+			"min": 1,
+			"max": 99,
+			"enable-if": "pause_at_percent",
+			"enable-if-description": "Turn on <cy>Pause at Percentage</c> to use this."
 		}
 	}
 }

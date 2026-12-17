@@ -151,6 +151,9 @@ $on_mod(Loaded) {
 }
 
 
+// Whether the game's own music was playing the last time the FMOD hook checked
+static bool s_lastMusicState = false;
+
 //End goal is to stop relying on this
 class $modify(FMODAudioEngine) {
     void update(float p0) {
@@ -158,17 +161,16 @@ class $modify(FMODAudioEngine) {
         if (!Mod::get()->getSavedValue<bool>("autoEnabled") || PlayLayer::get()) return;
         auto lel = LevelEditorLayer::get();
         if (lel && lel->m_playbackActive) return;
-        static bool lastMusicState = false;
 
         bool currentMusicState = FMODAudioEngine::isMusicPlaying(0);
-        if (currentMusicState != lastMusicState) {
+        if (currentMusicState != s_lastMusicState) {
             PlaybackManager& pbm = PlaybackManager::get();
             if (currentMusicState) {
                 pbm.control(false);
             } else {
                 pbm.control(true);
             }
-            lastMusicState = currentMusicState;
+            s_lastMusicState = currentMusicState;
         }
 
     }
@@ -192,7 +194,7 @@ class $modify(LevelEditorLayer) {
     }
     bool init(GJGameLevel* p0, bool p1) {
         if (!LevelEditorLayer::init(p0, p1)) return false;
-        if (!Mod::get()->getSavedValue<bool>("autoEnabled")) return true;
+        // Not gated behind auto, as pause at percentage may have paused media before entering the editor
         auto& pbm = PlaybackManager::get();
         pbm.m_immune = false;
         pbm.control(true);
@@ -200,21 +202,82 @@ class $modify(LevelEditorLayer) {
     }
 };
 
-class $modify(PlayLayer) {
+class $modify(MIPlayLayer, PlayLayer) {
+    struct Fields {
+        bool m_pauseAtPercent = false;
+        float m_pausePercent = 100.f;
+        // Set once media was paused for this attempt, so it isn't paused again if the player resumes it themselves
+        bool m_reachedPercent = false;
+        bool m_newAttempt = true;
+    };
+
     bool init(GJGameLevel* level, bool dontCreateObjects) {
+        // Platformer levels don't have a percentage
+        bool pauseAtPercent = Mod::get()->getSettingValue<bool>("pause_at_percent") && !level->isPlatformer();
+        m_fields->m_pauseAtPercent = pauseAtPercent;
+        m_fields->m_pausePercent = Mod::get()->getSettingValue<int64_t>("pause_percent");
+
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
+
+        if (pauseAtPercent) {
+            PlaybackManager::get().m_immune = false;
+            // Media can be playing when leaving the level, so make sure the menu music gets noticed
+            s_lastMusicState = false;
+            return true;
+        }
+
         if (!Mod::get()->getSavedValue<bool>("autoEnabled")) return true;
         auto& pbm = PlaybackManager::get();
         pbm.control(false);
         pbm.m_immune = true;
         return true;
     }
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        auto fields = m_fields.self();
+        if (!fields->m_pauseAtPercent) return;
+        fields->m_pausePercent = Mod::get()->getSettingValue<int64_t>("pause_percent");
+        fields->m_newAttempt = true;
+    }
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+        auto fields = m_fields.self();
+        if (!fields->m_pauseAtPercent || !m_player1 || m_player1->m_isDead) return;
+
+        bool pastPercent = this->getCurrentPercent() >= fields->m_pausePercent;
+        if (fields->m_newAttempt) {
+            fields->m_newAttempt = false;
+            // Respawning past the percentage (practice checkpoints) keeps media paused
+            if (!pastPercent) {
+                fields->m_reachedPercent = false;
+                PlaybackManager::get().control(true);
+            }
+        }
+        if (pastPercent && !fields->m_reachedPercent) {
+            fields->m_reachedPercent = true;
+            PlaybackManager::get().control(false);
+        }
+    }
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        PlayLayer::destroyPlayer(player, object);
+        auto fields = m_fields.self();
+        if (!fields->m_reachedPercent) return;
+        // This also gets called without the player dying (anticheat spike, noclip)
+        if (!m_player1 || !m_player1->m_isDead) return;
+        // In practice the next checkpoint may still be past the percentage, so the next attempt decides
+        if (m_isPracticeMode) return;
+        fields->m_reachedPercent = false;
+        PlaybackManager::get().control(true);
+    }
     void onQuit() {
+        bool pauseAtPercent = m_fields->m_pauseAtPercent;
         PlayLayer::onQuit();
-        if (!Mod::get()->getSavedValue<bool>("autoEnabled")) return;
+        bool autoEnabled = Mod::get()->getSavedValue<bool>("autoEnabled");
+        if (!autoEnabled && !pauseAtPercent) return;
         auto& pbm = PlaybackManager::get();
         pbm.m_immune = false;
-        if(!FMODAudioEngine::sharedEngine()->isMusicPlaying(0)) pbm.control(true);
+        // With auto on, media stays paused while the menu music is playing
+        if (!autoEnabled || !FMODAudioEngine::sharedEngine()->isMusicPlaying(0)) pbm.control(true);
     }
 };
 
